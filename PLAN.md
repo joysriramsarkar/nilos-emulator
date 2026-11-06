@@ -1,6 +1,6 @@
 # nilos-emulator — প্ল্যান (NilOS Studio)
 
-> Go 1.21, MIT। প্রতি-অ্যাপ worker (`nilosd`) + NilHost v1 (NDJSON stdio) + 12-class HAL + fault-injection + record/replay + deterministic golden + LSP/DAP + REST/SSE + QMP (graceful-degrade)।
+> Go 1.25 (`go.mod`: `go 1.25.0`), AGPL-3.0 (see `LICENSE`)। প্রতি-অ্যাপ worker (`nilosd`) + NilHost v1 (NDJSON stdio) + 12-class HAL + fault-injection + record/replay + deterministic golden + LSP/DAP + REST/SSE + QMP (graceful-degrade)। Runtime বর্তমানে শুধুই MockVM simulation (`runtime=mockvm`) — real `nil serve` integration বাকি।
 
 ## বর্তমান অবস্থা
 - Headless-ready: `nilctl` (create/start/install/launch/screenshot/battery/fault/record/replay/snapshot) UI ছাড়া; frozen clock+seed গোল্ডেন; CI 3-OS (`vet→test→7-bin build` + lightweight-budget <30MB)।

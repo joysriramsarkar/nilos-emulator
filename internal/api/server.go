@@ -82,7 +82,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(segs) == 0 {
-		s.writeJSON(w, http.StatusOK, map[string]string{"service": "nilemu", "version": "0.2.0"})
+		s.writeJSON(w, http.StatusOK, map[string]string{"service": "nilemu", "version": "0.2.0", "runtime": s.sup.RuntimeKind()})
 		return
 	}
 	switch segs[0] {
@@ -108,10 +108,12 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"uptime_s": int(time.Since(s.started).Seconds()),
-		"data_dir": s.mgr.DataDir(),
-		"mode":     "runtime",
+		"ok":           true,
+		"uptime_s":     int(time.Since(s.started).Seconds()),
+		"data_dir":     s.mgr.DataDir(),
+		"mode":         "runtime",
+		"runtime":      s.sup.RuntimeKind(),
+		"runtime_note": "MockVM simulation (canned apps) until real 'nil serve' integration",
 	})
 }
 

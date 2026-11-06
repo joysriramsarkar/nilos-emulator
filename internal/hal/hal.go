@@ -132,6 +132,8 @@ func (d *Dispatcher) Call(dev, op string, args json.RawMessage) (any, error) {
 		return d.notificationCall(op, args)
 	case "sensors":
 		return d.sensorCall(op, args)
+	case "camera":
+		return d.cameraCall(op, args)
 	case "display":
 		return d.displayCall(op, args)
 	case "audio", "haptics":
@@ -501,6 +503,25 @@ func (d *Dispatcher) sensorCall(op string, args json.RawMessage) (any, error) {
 		return map[string]any{"ok": true}, nil
 	}
 	return nil, fmt.Errorf("sensors: unknown op %s", op)
+}
+
+// cameraCall reports a clearly labelled simulated camera. There is no
+// physical camera device: capture never fabricates image data.
+func (d *Dispatcher) cameraCall(op string, args json.RawMessage) (any, error) {
+	switch op {
+	case "info", "get", "list":
+		return map[string]any{
+			"device": "camera", "simulated": true, "available": false,
+			"note": "simulated camera: no physical device attached, no image data available",
+		}, nil
+	case "capture", "photo", "take_picture":
+		return map[string]any{
+			"device": "camera", "simulated": true, "available": false, "ok": false,
+			"captured": false, "data": nil,
+			"note": "simulated camera: capture is a no-device placeholder, no image was captured",
+		}, nil
+	}
+	return nil, fmt.Errorf("camera: unknown op %s", op)
 }
 
 func (d *Dispatcher) displayCall(op string, args json.RawMessage) (any, error) {

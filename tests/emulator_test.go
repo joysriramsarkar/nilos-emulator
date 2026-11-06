@@ -1,10 +1,14 @@
 package tests
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/joysriramsarkar/nilos-emulator/internal/emulator"
+	"github.com/joysriramsarkar/nilos-emulator/internal/hal"
 )
 
 type POSProduct struct {
@@ -136,6 +140,67 @@ func TestNDBBreakpointManagement(t *testing.T) {
 	bps = append(bps, newBP)
 	if len(bps) != 3 || bps[2].Line != 88 {
 		t.Fatalf("Failed to add new breakpoint correctly")
+	}
+}
+
+// TestRealDeviceProfiles exercises the actual built-in profiles from
+// internal/emulator (the tests above use locally invented structs).
+func TestRealDeviceProfiles(t *testing.T) {
+	if len(emulator.DefaultProfiles) < 4 {
+		t.Fatalf("expected >=4 built-in profiles, got %d", len(emulator.DefaultProfiles))
+	}
+	ids := emulator.SortedProfileIDs(emulator.DefaultProfiles)
+	if len(ids) != len(emulator.DefaultProfiles) {
+		t.Fatalf("sorted ids %v do not cover all profiles", ids)
+	}
+	for id, p := range emulator.DefaultProfiles {
+		if p.ID != id {
+			t.Fatalf("profile key %q != profile ID %q", id, p.ID)
+		}
+		if p.Screen.WidthPx <= 0 || p.Screen.HeightPx <= 0 {
+			t.Fatalf("profile %s has invalid screen %dx%d", id, p.Screen.WidthPx, p.Screen.HeightPx)
+		}
+	}
+	pos, ok := emulator.DefaultProfiles["nilpos-terminal"]
+	if !ok {
+		t.Fatal("missing nilpos-terminal profile")
+	}
+	if !pos.Input.BarcodeScanner || !pos.Input.ThermalPrinter {
+		t.Fatalf("POS profile must expose scanner+printer inputs: %+v", pos.Input)
+	}
+	phone, ok := emulator.DefaultProfiles["nilphone-ultra"]
+	if !ok || !phone.Input.Touch || phone.Battery.CapacityMah <= 0 {
+		t.Fatalf("unexpected phone profile: %+v (ok=%v)", phone, ok)
+	}
+	// Profiles must round-trip through JSON (they are served over the API).
+	if _, err := json.Marshal(emulator.DefaultProfiles); err != nil {
+		t.Fatalf("profiles not JSON-serializable: %v", err)
+	}
+}
+
+// TestRealHALForPOSProfile drives the real internal/hal dispatcher the way
+// a NilPOS app would: printer receipt round-trip + scanner + battery.
+func TestRealHALForPOSProfile(t *testing.T) {
+	d := hal.NewDispatcher(hal.Config{DeviceID: "pos-test"})
+	res, err := d.Call("printer", "print", json.RawMessage(`{"lines":["TOTAL = 6720"]}`))
+	if err != nil {
+		t.Fatalf("printer print: %v", err)
+	}
+	if m := res.(map[string]any); m["ok"] != true {
+		t.Fatalf("unexpected printer result: %+v", m)
+	}
+	scan, err := d.Call("scanner", "scan", json.RawMessage(`{"value":"8901030012345"}`))
+	if err != nil {
+		t.Fatalf("scanner scan: %v", err)
+	}
+	if m := scan.(map[string]any); m["value"] != "8901030012345" || m["format"] != "EAN13" {
+		t.Fatalf("unexpected scan result: %+v", m)
+	}
+	if _, err := d.Call("camera", "capture", nil); err != nil {
+		t.Fatalf("camera must be simulated-labelled, not unknown device: %v", err)
+	}
+	if _, err := d.Call("no-such-device", "get", nil); err == nil || !strings.Contains(err.Error(), "unknown HAL device") {
+		t.Fatalf("expected unknown-device error, got %v", err)
 	}
 }
 

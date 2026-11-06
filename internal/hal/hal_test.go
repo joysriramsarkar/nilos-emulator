@@ -94,6 +94,34 @@ func TestStorageIsolation(t *testing.T) {
 	}
 }
 
+func TestCameraDispatchIsSimulatedNoDevice(t *testing.T) {
+	d := NewDispatcher(Config{DeviceID: "dev1"})
+	res, err := d.Call("camera", "capture", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("camera capture should return simulated result, not unknown-device error: %v", err)
+	}
+	m, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected camera result type %T", res)
+	}
+	if m["simulated"] != true || m["available"] != false || m["captured"] != false {
+		t.Fatalf("camera result must be labelled simulated/no-device: %+v", m)
+	}
+	if note, _ := m["note"].(string); !strings.Contains(note, "simulated") {
+		t.Fatalf("camera note must say simulated: %+v", m)
+	}
+	info, err := d.Call("camera", "info", nil)
+	if err != nil {
+		t.Fatalf("camera info: %v", err)
+	}
+	if im := info.(map[string]any); im["simulated"] != true || im["available"] != false {
+		t.Fatalf("unexpected camera info: %+v", im)
+	}
+	if _, err := d.Call("camera", "bogus", nil); err == nil || !strings.Contains(err.Error(), "camera: unknown op") {
+		t.Fatalf("expected camera unknown-op error, got %v", err)
+	}
+}
+
 func TestPermissionEnforced(t *testing.T) {
 	d := NewDispatcher(Config{DeviceID: "dev1", Permit: func(device, op string) error {
 		return vfs.ErrEscape // simulate denial

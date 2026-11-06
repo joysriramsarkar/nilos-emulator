@@ -224,4 +224,7 @@ func TestHealthAndAuth(t *testing.T) {
 	if health["ok"] != true {
 		t.Fatalf("unexpected health: %+v", health)
 	}
+	if health["runtime"] != "mockvm" {
+		t.Fatalf("health must honestly expose runtime=mockvm, got %+v", health)
+	}
 }

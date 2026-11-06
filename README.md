@@ -27,13 +27,18 @@ instead of an Android-style full-system QEMU machine.
 | Rendering | `internal/render` — Alap tree → SVG, with a golden screenshot test |
 | System mode | `internal/qemu` — QMP client + real framebuffer via `screendump` (PPM→PNG) |
 | Control API | `internal/api` — REST + Server-Sent Events (same API used by the UI and CLI) |
-| UI | `public/studio.html` — device frame, live UI tree, HAL, Bangla keyboard, record/replay, debugger, system mode |
-| CLI | `cmd/nilctl` (control), `cmd/nilsign` (signing), `cmd/nilsp` (LSP), `cmd/nildap` (DAP), `cmd/nilstudio` (native shell) |
+| UI | `public/studio.html` — API health, device list/create/start, app launch, live UI-tree/frame info (vanilla JS, no CDN) |
+| CLI | `cmd/nilctl` (control), `cmd/nilsign` (signing), `cmd/nilsp` (LSP), `cmd/nildap` (DAP), `cmd/nilstudio` (native shell), `cmd/nilosd` (worker) |
 
-Apps run as **separate processes** (`nilosd`). A crashing app cannot take the
-emulator down, and the emulator detects exits even without a clean message.
-When the real `nil serve` runtime is available, point the emulator at it; the
-worker interface is identical.
+> **⚠ MockVM honesty:** there is **no real NilLang execution yet**. The only
+> integrated runtime is the **MockVM simulation** (`internal/runtime/mockvm.go`)
+> — canned counter / notes / calculator / POS / music apps chosen by app
+> id/name. `cmd/nilosd` also just hosts `RunMockVM`, and when no worker binary
+> is found the supervisor falls back to the in-process MockVM, logging
+> `MOCKVM SIMULATION: …` at warn level. The API says so too:
+> `GET /api/v1/health` returns `"runtime":"mockvm"`, as do `/api/v1/sessions`
+> entries. Real `nil serve` integration remains future work (see PLAN.md);
+> do not treat frames/patches/HAL results as real app behaviour.
 
 ---
 
@@ -50,8 +55,8 @@ Open **http://127.0.0.1:8085/studio.html**.
 1. **Create** a device (NilPhone Ultra / NilPad Pro / NilPOS / NilOS Desktop).
 2. **Start** it.
 3. **Install** `firmware/sample-notes.nilax` (already signed & trusted).
-4. **Launch** `org.nilang.notes` — its UI tree renders live; taps go back to
-   the app.
+4. **Launch** `org.nilang.notes` — the **MockVM canned notes app** renders a
+   live UI tree; taps go back to the mock. (Not the real notes app.)
 
 Or do it all from the CLI:
 
@@ -193,15 +198,19 @@ flow.
 ## 📁 Layout
 
 ```
-cmd/            nilemu (server), nilosd (worker), nilctl (control CLI),
-                nilsign (signing), nilsp (LSP), nildap (DAP), nilstudio (shell)
-internal/       config, vfs, sandbox, packages, emulator, runtime, hal, bus,
-                supervisor, api, render, textutil, record, lsp, dap, qemu, jsonwire
+. (package main)           server: main.go, db.go, nil_runner.go,
+                           qemu_bridge.go, lsp_ndb.go, extensions.go
+cmd/                       nilosd (worker), nilctl (control CLI),
+                           nilsign (signing), nilsp (LSP), nildap (DAP),
+                           nilstudio (shell) — there is no cmd/nilemu
+internal/                  config, vfs, sandbox, packages, emulator, runtime,
+                           hal, bus, supervisor, api, render, textutil,
+                           record, lsp, dap, qemu, jsonwire
 devices/profiles/*.json    device templates (data, not code)
 firmware/                  sample signed .nilax app
 docs/                      protocol.md, hal.md, debug.md
-public/                    studio.html + legacy device.html
-os/ (qemu_bridge.go)       optional system mode
+public/                    studio.html (only page; no device.html)
+qemu_bridge.go + internal/qemu   optional system mode (no os/ directory)
 ```
 
 ---

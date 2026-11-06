@@ -70,6 +70,32 @@ func TestSessionHandshakeFrameAndPatch(t *testing.T) {
 	}
 }
 
+func TestPatchAppliesSetOpsAndCountsSeqGaps(t *testing.T) {
+	s := &Session{tree: json.RawMessage(`{"id":"root","type":"Column","props":{},"children":[{"id":"counter","type":"Text","props":{"text":"old"}}]}`)}
+	s.dispatch("patch", []byte(`{"t":"patch","seq":5,"ops":[{"op":"set","id":"counter","prop":"text","value":"new"}]}`))
+	if tree := string(s.LastTree()); !strings.Contains(tree, `"new"`) || strings.Contains(tree, `"old"`) {
+		t.Fatalf("patch set op not applied to tree: %s", tree)
+	}
+	if last, gaps := s.SeqStats(); last != 5 || gaps != 0 {
+		t.Fatalf("unexpected seq stats after first patch: last=%d gaps=%d", last, gaps)
+	}
+	// Unsupported op must not corrupt the tree, but seq gap (5 -> 8) is counted.
+	s.dispatch("patch", []byte(`{"t":"patch","seq":8,"ops":[{"op":"remove","id":"counter"}]}`))
+	if tree := string(s.LastTree()); !strings.Contains(tree, `"new"`) {
+		t.Fatalf("unsupported op corrupted tree: %s", tree)
+	}
+	if last, gaps := s.SeqStats(); last != 8 || gaps != 1 {
+		t.Fatalf("expected seq gap counted: last=%d gaps=%d", last, gaps)
+	}
+	if _, patches := s.Stats(); patches != 2 {
+		t.Fatalf("expected 2 patches, got %d", patches)
+	}
+	// Applying to empty tree is a no-op.
+	if _, ok := applyPatchOps(nil, json.RawMessage(`[{"op":"set","id":"x","prop":"text","value":"y"}]`)); ok {
+		t.Fatal("applyPatchOps on nil tree should report not applied")
+	}
+}
+
 func TestHandshakeTimeout(t *testing.T) {
 	tr := NewPipeTransport(func(in io.Reader, out io.Writer) error {
 		// Never send hello.

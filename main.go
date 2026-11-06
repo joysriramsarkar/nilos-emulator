@@ -121,12 +121,47 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           legacySecurity(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
+}
+
+// legacySecurity applies the same mutation security as internal/api to the
+// legacy mux (which predates /api/v1): cross-origin mutations are rejected,
+// and when NILEMU_TOKEN is configured (cfg.AuthToken) every non-GET request
+// — legacy or /api/v1 — must present X-Nilemu-Token (or ?token=). The v1
+// handler enforces this again internally; static GETs stay open on loopback.
+func legacySecurity(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if origin := r.Header.Get("Origin"); origin != "" && !isLoopbackOriginLegacy(origin) {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+			if cfg.AuthToken != "" {
+				token := r.Header.Get("X-Nilemu-Token")
+				if token == "" {
+					token = r.URL.Query().Get("token")
+				}
+				if token != cfg.AuthToken {
+					http.Error(w, "invalid or missing token", http.StatusUnauthorized)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackOriginLegacy(origin string) bool {
+	o := strings.ToLower(origin)
+	return strings.HasPrefix(o, "http://127.0.0.1") ||
+		strings.HasPrefix(o, "http://localhost") ||
+		strings.HasPrefix(o, "http://[::1]") ||
+		strings.HasPrefix(o, "https://127.0.0.1")
 }
 
 // ─── Notes Handlers ──────────────────────────────────────────────────
@@ -323,7 +358,8 @@ func handleEmulatorStatus(w http.ResponseWriter, r *http.Request) {
 		"os": map[string]interface{}{
 			"name":        "NilOS Lightweight Runtime",
 			"version":     "0.2.0",
-			"runtime":     "NilHost Protocol v1",
+			"runtime":     "mockvm",
+			"protocol":    "NilHost Protocol v1",
 			"mode":        "app-runtime",
 			"uptime":      fmt.Sprintf("%d seconds", int(time.Since(startTime).Seconds())),
 			"devices":     len(devices),

@@ -298,6 +298,10 @@ func GenerateKeyPair() (ed25519.PrivateKey, string, error) {
 
 // SignDir signs sourceDir (containing manifest.json and payload/) with priv
 // and writes a deterministic .nilax zip to outFile.
+//
+// It does NOT mutate sourceDir: SIGNATURE.json is generated in memory and
+// written only as an entry of outFile (an earlier version wrote it into
+// sourceDir, dirtying the caller's source tree as a side effect).
 func SignDir(sourceDir, outFile string, priv ed25519.PrivateKey, keyID string) error {
 	manifestBytes, err := os.ReadFile(filepath.Join(sourceDir, "manifest.json"))
 	if err != nil {
@@ -327,10 +331,76 @@ func SignDir(sourceDir, outFile string, priv ed25519.PrivateKey, keyID string) e
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(sourceDir, "SIGNATURE.json"), sigBytes, 0o644); err != nil {
+	return zipDirWithExtra(sourceDir, outFile, map[string][]byte{"SIGNATURE.json": sigBytes})
+}
+
+// zipDirWithExtra is ZipDir plus in-memory entries (overriding any stale
+// on-disk file of the same name), without writing them into src.
+func zipDirWithExtra(src, dst string, extra map[string][]byte) error {
+	var files []string
+	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(src, path)
+		if rerr != nil {
+			return rerr
+		}
+		if _, overridden := extra[filepath.ToSlash(rel)]; overridden {
+			return nil // stale on-disk copy is replaced by the in-memory entry
+		}
+		files = append(files, path)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	return ZipDir(sourceDir, outFile)
+	sort.Strings(files)
+
+	names := make([]string, 0, len(files)+len(extra))
+	byName := make(map[string][]byte, len(extra))
+	for name, data := range extra {
+		names = append(names, name)
+		byName[name] = data
+	}
+	for _, path := range files {
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		names = append(names, name)
+		byName[name] = data
+	}
+	sort.Strings(names)
+
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	zw := zip.NewWriter(out)
+	defer zw.Close()
+	fixed := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, name := range names {
+		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		hdr.Modified = fixed
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(byName[name]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ComputeDirDigest computes the payload digest for a directory tree using the

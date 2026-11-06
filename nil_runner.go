@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 	"sync"
 	"time"
 )
+
+// nilExecTimeout bounds every legacy `nil` subprocess invocation.
+const nilExecTimeout = 30 * time.Second
 
 // NilAppMetadata describes a real NilLang application found in the ecosystem
 type NilAppMetadata struct {
@@ -183,15 +187,28 @@ func (m *NilRunnerManager) scanNilFiles(dir string) []string {
 	return files
 }
 
-// ExecuteNilCode runs code or a file with nil.exe
+// ExecuteNilCode runs code or a file with nil.exe. A filePath, when given,
+// must lie inside the workspace guard (same check as the neighbouring
+// file read/save handlers); execution is bounded by nilExecTimeout.
 func (m *NilRunnerManager) ExecuteNilCode(code string, filePath string, input string) NilExecutionResult {
 	start := time.Now()
 
 	var targetFile string
 	var cleanup bool
 
-	if filePath != "" && fileExists(filePath) {
-		targetFile = filePath
+	if filePath != "" {
+		safe := filePath
+		if workspace != nil {
+			checked, err := workspace.Check(filePath)
+			if err != nil {
+				return NilExecutionResult{Success: false, Error: "path outside workspace", ExitCode: 1, Execution: time.Since(start).String()}
+			}
+			safe = checked
+		}
+		if !fileExists(safe) {
+			return NilExecutionResult{Success: false, Error: "file not found", ExitCode: 1, Execution: time.Since(start).String()}
+		}
+		targetFile = safe
 	} else if code != "" {
 		tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("nilos_eval_%d.nil", time.Now().UnixNano()))
 		if err := os.WriteFile(tmpFile, []byte(code), 0644); err != nil {
@@ -215,8 +232,11 @@ func (m *NilRunnerManager) ExecuteNilCode(code string, filePath string, input st
 		defer os.Remove(targetFile)
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), nilExecTimeout)
+	defer cancel()
+
 	// 1. Execute program with nil.exe run
-	cmd := exec.Command(m.nilBinary, "run", targetFile)
+	cmd := exec.CommandContext(ctx, m.nilBinary, "run", targetFile)
 	if input != "" {
 		cmd.Stdin = strings.NewReader(input)
 	} else {
@@ -244,17 +264,24 @@ func (m *NilRunnerManager) ExecuteNilCode(code string, filePath string, input st
 
 	// 2. Capture HIR (High-Level Intermediate Representation) from nil.exe hir
 	var hirOutput string
-	hirCmd := exec.Command(m.nilBinary, "hir", targetFile)
+	hirCmd := exec.CommandContext(ctx, m.nilBinary, "hir", targetFile)
 	if hirBytes, hirErr := hirCmd.CombinedOutput(); hirErr == nil {
 		hirOutput = string(hirBytes)
+	}
+	if ctx.Err() == context.DeadlineExceeded && err == nil {
+		err = ctx.Err()
 	}
 
 	duration := time.Since(start).String()
 
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+	}
 	return NilExecutionResult{
 		Success:   err == nil,
 		Output:    outStr,
-		Error:     fmt.Sprintf("%v", err),
+		Error:     errStr,
 		ExitCode:  exitCode,
 		HIR:       hirOutput,
 		Execution: duration,
@@ -343,6 +370,19 @@ func handleNilangSaveFile(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// checkWorkspacePath enforces the workspace guard for a user-supplied path,
+// writing 403 and returning false when it lies outside the workspace.
+func checkWorkspacePath(w http.ResponseWriter, path string) bool {
+	if path == "" || workspace == nil {
+		return true
+	}
+	if _, err := workspace.Check(path); err != nil {
+		http.Error(w, "path outside workspace", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
 func handleNilangExecute(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodPost {
@@ -359,6 +399,9 @@ func handleNilangExecute(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if !checkWorkspacePath(w, req.FilePath) {
+		return
+	}
 
 	result := globalNilRunner.ExecuteNilCode(req.Code, req.FilePath, req.Input)
 	json.NewEncoder(w).Encode(result)
@@ -366,22 +409,48 @@ func handleNilangExecute(w http.ResponseWriter, r *http.Request) {
 
 func handleNilangHIR(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	filePath := r.URL.Query().Get("path")
-
-	var cmd *exec.Cmd
-	if filePath != "" && fileExists(filePath) {
-		cmd = exec.Command(globalNilRunner.nilBinary, "hir", filePath)
+	if filePath == "" && r.Body != nil {
+		var req struct {
+			Path string `json:"path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		filePath = req.Path
+	}
+	if filePath == "" {
+		// Default to notes main.nil (still subject to the workspace check).
+		filePath = filepath.Join("..", "notes-app-nilLang", "src", "main.nil")
+	}
+	// Same workspace restriction as handleNilangReadFile/handleNilangSaveFile:
+	// never run the compiler binary on a path outside the workspace.
+	var safe string
+	var err error
+	if workspace != nil {
+		safe, err = workspace.Check(filePath)
+		if err != nil {
+			http.Error(w, "path outside workspace", http.StatusForbidden)
+			return
+		}
 	} else {
-		// Default to notes main.nil
-		notesMain := filepath.Join("..", "notes-app-nilLang", "src", "main.nil")
-		cmd = exec.Command(globalNilRunner.nilBinary, "hir", notesMain)
+		safe = filePath
+	}
+	if !fileExists(safe) {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), nilExecTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, globalNilRunner.nilBinary, "hir", safe)
 	out, err := cmd.CombinedOutput()
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success": err == nil,
 		"hir":     string(out),
-		"path":    filePath,
+		"path":    safe,
 	})
 }
 
@@ -389,12 +458,19 @@ func handleNilangHIR(w http.ResponseWriter, r *http.Request) {
 // API (/api/v1) for interactive apps.
 func handleRunNilang(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req struct {
 		Code     string `json:"code"`
 		FilePath string `json:"filePath"`
 		Input    string `json:"input"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	if !checkWorkspacePath(w, req.FilePath) {
+		return
+	}
 	result := globalNilRunner.ExecuteNilCode(req.Code, req.FilePath, req.Input)
 	json.NewEncoder(w).Encode(result)
 }

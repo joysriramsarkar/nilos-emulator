@@ -36,12 +36,23 @@ type Event struct {
 	Ts       int64           `json:"ts"`
 }
 
+// RuntimeMockVM is the only runtime currently integrated. Until a real
+// `nil serve` worker is wired in, every session is a MockVM simulation
+// (canned apps in internal/runtime/mockvm.go), whether it runs in-process
+// or via the nilosd worker binary (which itself hosts RunMockVM).
+const RuntimeMockVM = "mockvm"
+
+// RuntimeKind reports the app runtime in use. It must stay "mockvm" until
+// real nil serve integration lands; do not relabel it.
+func (s *Supervisor) RuntimeKind() string { return RuntimeMockVM }
+
 // SessionInfo is a JSON view of a running session.
 type SessionInfo struct {
 	DeviceID string `json:"device_id"`
 	AppID    string `json:"app_id"`
 	Session  string `json:"session"`
 	State    string `json:"state"`
+	Runtime  string `json:"runtime"`
 	Pid      int    `json:"pid"`
 	Frames   uint64 `json:"frames"`
 	Patches  uint64 `json:"patches"`
@@ -322,7 +333,7 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 		return "", 0, err
 	}
 
-	se := &session{info: SessionInfo{DeviceID: dev.ID, AppID: app.ID, Session: sess.ID, State: sess.State(), Pid: pid}, sess: sess, hal: dispatcher, app: app, device: dev, release: release}
+	se := &session{info: SessionInfo{DeviceID: dev.ID, AppID: app.ID, Session: sess.ID, State: sess.State(), Runtime: RuntimeMockVM, Pid: pid}, sess: sess, hal: dispatcher, app: app, device: dev, release: release}
 	s.mu.Lock()
 	s.sessions[key] = se
 	s.mu.Unlock()
@@ -332,8 +343,10 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 	return sess.ID, pid, nil
 }
 
-// newTransport chooses a real worker binary when available, otherwise the
-// built-in mock VM so the emulator works without the NilLang toolchain.
+// newTransport chooses a worker binary when available, otherwise the
+// built-in mock VM. NOTE: even the worker binary (cmd/nilosd) currently
+// hosts RunMockVM, so either path is a MockVM simulation — not real
+// NilLang execution — until `nil serve` integration lands.
 func (s *Supervisor) newTransport(dev *emulator.Device, app emulator.InstalledApp) (runtime.Transport, int, error) {
 	if bin := s.workerBinary(); bin != "" {
 		env := append(os.Environ(),
@@ -345,10 +358,17 @@ func (s *Supervisor) newTransport(dev *emulator.Device, app emulator.InstalledAp
 			[]string{"--app", app.InstallPath, "--entry", app.Entry, "--id", app.ID, "--name", app.Name},
 			app.InstallPath, env, os.Stderr)
 		if err == nil {
+			s.manager.Logs().Emit(emulator.LogEntry{DeviceID: dev.ID, AppID: app.ID, Level: "warn", Tag: "runtime",
+				Message: "MOCKVM SIMULATION: nilosd worker hosts the built-in MockVM (canned apps); real 'nil serve' runtime is not integrated yet"})
 			return tr, tr.Pid(), nil
 		}
 		s.manager.Logs().Emit(emulator.LogEntry{DeviceID: dev.ID, AppID: app.ID, Level: "warn", Tag: "runtime",
 			Message: "worker binary failed, using built-in mock: " + err.Error()})
+	} else {
+		// Loud fallback: without this warning the canned MockVM apps are
+		// indistinguishable from a real NilLang runtime in the UI.
+		s.manager.Logs().Emit(emulator.LogEntry{DeviceID: dev.ID, AppID: app.ID, Level: "warn", Tag: "runtime",
+			Message: "MOCKVM SIMULATION: no nilosd worker / real 'nil serve' runtime found; running in-process MockVM (canned apps, not real NilLang execution)"})
 	}
 	tr := runtime.NewPipeTransport(func(in io.Reader, out io.Writer) error {
 		return runtime.RunMockVM(runtime.AppInfo{ID: app.ID, Name: app.Name, Version: app.Version, Entry: app.Entry}, in, out)

@@ -75,6 +75,7 @@ type Session struct {
 	mu      sync.Mutex
 	state   string
 	lastSeq uint64
+	seqGaps uint64
 	tree    json.RawMessage
 	patches uint64
 	frames  uint64
@@ -175,10 +176,11 @@ func (s *Session) dispatch(t string, line []byte) {
 			s.mu.Lock()
 			s.tree = f.Tree
 			s.frames++
-			if f.Seq > s.lastSeq {
-				s.lastSeq = f.Seq
-			}
+			expected, gap := s.noteSeqLocked(f.Seq)
 			s.mu.Unlock()
+			if gap {
+				s.emitLog(LogMsg{Level: "warn", Tag: "protocol", Msg: fmt.Sprintf("frame seq gap: expected %d got %d", expected, f.Seq)})
+			}
 			if s.cb.OnFrame != nil {
 				s.cb.OnFrame(f)
 			}
@@ -188,7 +190,18 @@ func (s *Session) dispatch(t string, line []byte) {
 		if json.Unmarshal(line, &p) == nil {
 			s.mu.Lock()
 			s.patches++
+			expected, gap := s.noteSeqLocked(p.Seq)
+			// Best-effort apply: only {"op":"set","id":...,"prop":...,
+			// "value":...} ops against the cached tree are applied (see
+			// applyPatchOps). Other ops are still forwarded via OnPatch
+			// but do not mutate LastTree; the next full frame resyncs.
+			if applied, ok := applyPatchOps(s.tree, p.Ops); ok {
+				s.tree = applied
+			}
 			s.mu.Unlock()
+			if gap {
+				s.emitLog(LogMsg{Level: "warn", Tag: "protocol", Msg: fmt.Sprintf("patch seq gap: expected %d got %d", expected, p.Seq)})
+			}
 			if s.cb.OnPatch != nil {
 				s.cb.OnPatch(p)
 			}
@@ -401,6 +414,101 @@ func (s *Session) Stats() (frames, patches uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.frames, s.patches
+}
+
+// SeqStats returns the highest seq seen and the number of seq gaps
+// (a gap is a frame/patch whose seq jumps by more than one).
+func (s *Session) SeqStats() (lastSeq, gaps uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastSeq, s.seqGaps
+}
+
+// noteSeqLocked records seq (frames and patches share one VM sequence).
+// Caller must hold s.mu. Returns the expected seq and whether a gap occurred.
+func (s *Session) noteSeqLocked(seq uint64) (expected uint64, gap bool) {
+	if seq == 0 {
+		return 0, false
+	}
+	if s.lastSeq != 0 && seq > s.lastSeq+1 {
+		s.seqGaps++
+		gap = true
+		expected = s.lastSeq + 1
+	}
+	if seq > s.lastSeq {
+		s.lastSeq = seq
+	}
+	return expected, gap
+}
+
+type patchOp struct {
+	Op    string          `json:"op"`
+	ID    string          `json:"id"`
+	Prop  string          `json:"prop"`
+	Value json.RawMessage `json:"value"`
+}
+
+// applyPatchOps applies {"op":"set","id","prop","value"} ops to the cached
+// tree by locating the node with that id (recursively) and setting
+// props[prop]=value. Returns (nil,false) when there is no tree, ops are
+// malformed, or no op applied, so callers keep the previous tree.
+func applyPatchOps(tree json.RawMessage, opsRaw json.RawMessage) (json.RawMessage, bool) {
+	if len(tree) == 0 || len(opsRaw) == 0 {
+		return nil, false
+	}
+	var ops []patchOp
+	if json.Unmarshal(opsRaw, &ops) != nil || len(ops) == 0 {
+		return nil, false
+	}
+	var root any
+	if json.Unmarshal(tree, &root) != nil {
+		return nil, false
+	}
+	applied := false
+	for _, op := range ops {
+		if op.Op != "set" || op.ID == "" || op.Prop == "" || len(op.Value) == 0 {
+			continue
+		}
+		var val any
+		if json.Unmarshal(op.Value, &val) != nil {
+			continue
+		}
+		if node := findNodeByID(root, op.ID); node != nil {
+			props, _ := node["props"].(map[string]any)
+			if props == nil {
+				props = map[string]any{}
+				node["props"] = props
+			}
+			props[op.Prop] = val
+			applied = true
+		}
+	}
+	if !applied {
+		return nil, false
+	}
+	out, err := json.Marshal(root)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func findNodeByID(v any, id string) map[string]any {
+	node, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if node["id"] == id {
+		return node
+	}
+	if children, ok := node["children"].([]any); ok {
+		for _, c := range children {
+			if found := findNodeByID(c, id); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
 }
 
 // Pid returns the worker process id (0 for in-process VMs).

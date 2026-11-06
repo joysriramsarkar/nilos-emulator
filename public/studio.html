@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NilOS Studio — MockVM Simulation</title>
+<style>
+  body{font-family:system-ui,Segoe UI,Arial,sans-serif;margin:2rem;max-width:960px;color:#111}
+  .warn{background:#fff3cd;border:2px solid #d39e00;padding:1rem;border-radius:8px}
+  .card{border:1px solid #ccc;border-radius:8px;padding:1rem;margin:1rem 0}
+  button{margin:.25rem;padding:.4rem .8rem;cursor:pointer}
+  select,input{padding:.35rem;margin:.25rem}
+  pre{background:#111;color:#d6ffd6;padding:1rem;overflow:auto;max-height:420px;border-radius:6px}
+  .muted{color:#555} .err{color:#b00020} .ok{color:#087f23}
+  li{margin:.3rem 0}
+</style>
+</head>
+<body>
+<h1>NilOS Studio</h1>
+
+<div class="warn" role="alert">
+  <strong>⚠ MockVM simulation — not a real NilLang runtime.</strong><br>
+  Runtime reported by the API: <code id="runtimeLabel">unknown</code>.
+  Apps launched here run on the built-in <strong>MockVM</strong> (canned
+  counter / notes / calculator / POS / music apps in
+  <code>internal/runtime/mockvm.go</code>, also hosted by <code>nilosd</code>).
+  Real <code>nil serve</code> integration is <strong>not</strong> wired up yet —
+  do not treat frames, patches or HAL results as real NilLang execution.
+</div>
+
+<div class="card">
+  <h2>API health</h2>
+  <p id="health" class="muted">loading…</p>
+  <label>API token (only if server started with <code>NILEMU_TOKEN</code>):
+    <input id="token" type="password" placeholder="X-Nilemu-Token" autocomplete="off">
+  </label>
+  <button id="refresh">Refresh</button>
+</div>
+
+<div class="card">
+  <h2>Devices</h2>
+  <p>
+    <select id="profile"></select>
+    <input id="devName" placeholder="device name (optional)">
+    <button id="createDevice">Create device</button>
+    <button id="startDevice">Start selected</button>
+    <button id="stopDevice">Stop selected</button>
+  </p>
+  <ul id="devices"><li class="muted">loading…</li></ul>
+</div>
+
+<div class="card">
+  <h2>Apps on selected device</h2>
+  <p class="muted">Apps must be installed first (e.g. <code>nilctl install firmware/sample-notes.nilax</code>).
+  Launching starts the selected app <em>mock</em> via the supervisor.</p>
+  <ul id="apps"><li class="muted">select a device above</li></ul>
+  <button id="launch" disabled>Launch selected app (MockVM)</button>
+</div>
+
+<div class="card">
+  <h2>Frame / tree</h2>
+  <p id="frameInfo" class="muted">no frame yet</p>
+  <div id="treeView"></div>
+  <details><summary>Raw tree JSON</summary><pre id="treeRaw">{}</pre></details>
+</div>
+
+<p id="status" class="muted"></p>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let selectedDevice = "", selectedApp = "", pollTimer = null;
+
+const tokenEl = $("token");
+tokenEl.value = sessionStorage.getItem("nilemu_token") || "";
+tokenEl.addEventListener("change", () => sessionStorage.setItem("nilemu_token", tokenEl.value));
+
+function headers(write) {
+  const h = {};
+  if (write && tokenEl.value) h["X-Nilemu-Token"] = tokenEl.value;
+  if (write) h["Content-Type"] = "application/json";
+  return h;
+}
+function say(msg, cls) { const s = $("status"); s.textContent = msg; s.className = cls || "muted"; }
+async function api(path, opts) {
+  opts = opts || {};
+  opts.headers = headers(!!opts.body || opts.method === "POST");
+  const res = await fetch(path, opts);
+  const text = await res.text();
+  let data = null; try { data = JSON.parse(text); } catch (e) { data = text; }
+  if (!res.ok) throw new Error(res.status + " " + (data && data.error ? data.error : text));
+  return data;
+}
+const post = path => api(path, {method: "POST", body: "{}"});
+
+async function loadHealth() {
+  try {
+    const h = await api("/api/v1/health");
+    $("runtimeLabel").textContent = h.runtime || "unknown";
+    $("health").innerHTML = "";
+    const span = document.createElement("span");
+    span.className = h.ok ? "ok" : "err";
+    span.textContent = (h.ok ? "ok" : "NOT OK") + " · runtime=" + (h.runtime || "?") +
+      " · uptime " + h.uptime_s + "s · data_dir " + (h.data_dir || "") +
+      (h.runtime_note ? " · " + h.runtime_note : "");
+    $("health").appendChild(span);
+  } catch (e) { $("health").textContent = "health failed: " + e.message; $("health").className = "err"; }
+}
+
+async function loadProfiles() {
+  try {
+    const list = await api("/api/v1/profiles");
+    const sel = $("profile"); sel.innerHTML = "";
+    (list || []).forEach(p => {
+      const o = document.createElement("option");
+      o.value = p.id; o.textContent = p.id;
+      sel.appendChild(o);
+    });
+  } catch (e) { say("profiles failed: " + e.message, "err"); }
+}
+
+async function loadDevices() {
+  const ul = $("devices"); ul.innerHTML = "";
+  try {
+    const devices = await api("/api/v1/devices");
+    if (!devices || !devices.length) {
+      ul.innerHTML = "<li class='muted'>no devices — create one above</li>";
+      selectedDevice = ""; loadApps(); return;
+    }
+    devices.forEach(d => {
+      const li = document.createElement("li");
+      const radio = document.createElement("input");
+      radio.type = "radio"; radio.name = "device"; radio.value = d.id;
+      radio.checked = (d.id === selectedDevice) || (!selectedDevice && ul.children.length === 0);
+      if (radio.checked) selectedDevice = d.id;
+      radio.addEventListener("change", () => { selectedDevice = d.id; selectedApp = ""; loadApps(); });
+      li.appendChild(radio);
+      li.appendChild(document.createTextNode(
+        " " + d.id + " · " + (d.name || "") + " · profile=" + d.profile_id + " · state=" + d.state));
+      ul.appendChild(li);
+    });
+    loadApps();
+  } catch (e) { ul.innerHTML = ""; const li = document.createElement("li"); li.className = "err"; li.textContent = "devices failed: " + e.message; ul.appendChild(li); }
+}
+
+async function loadApps() {
+  const ul = $("apps"); ul.innerHTML = "";
+  $("launch").disabled = true;
+  if (!selectedDevice) { ul.innerHTML = "<li class='muted'>select a device above</li>"; return; }
+  try {
+    const apps = await api("/api/v1/devices/" + encodeURIComponent(selectedDevice) + "/apps");
+    if (!apps || !apps.length) {
+      ul.innerHTML = "<li class='muted'>no apps installed on this device</li>"; return;
+    }
+    apps.forEach(a => {
+      const li = document.createElement("li");
+      const radio = document.createElement("input");
+      radio.type = "radio"; radio.name = "app"; radio.value = a.id;
+      radio.addEventListener("change", () => { selectedApp = a.id; $("launch").disabled = false; });
+      li.appendChild(radio);
+      li.appendChild(document.createTextNode(" " + a.id + " · " + (a.name || "") + " v" + (a.version || "")));
+      ul.appendChild(li);
+    });
+  } catch (e) { const li = document.createElement("li"); li.className = "err"; li.textContent = "apps failed: " + e.message; ul.appendChild(li); }
+}
+
+function countNodes(node) {
+  if (!node || typeof node !== "object") return 0;
+  let n = 1;
+  (node.children || []).forEach(c => { n += countNodes(c); });
+  return n;
+}
+function renderTree(node, depth) {
+  if (!node || typeof node !== "object") return;
+  const div = document.createElement("div");
+  div.style.marginLeft = (depth * 18) + "px";
+  const props = node.props || {};
+  const label = props.text || props.label || props.title || "";
+  div.textContent = node.type + (node.id ? " #" + node.id : "") + (label ? " — " + label : "");
+  $("treeView").appendChild(div);
+  (node.children || []).forEach(c => renderTree(c, depth + 1));
+}
+
+async function pollFrame() {
+  if (!selectedDevice || !selectedApp) return;
+  try {
+    const tree = await api("/api/v1/devices/" + encodeURIComponent(selectedDevice) +
+      "/apps/" + encodeURIComponent(selectedApp) + "/tree");
+    const root = (tree && tree.tree !== undefined) ? tree.tree : tree;
+    if (!root) { $("frameInfo").textContent = "no frame yet (tree=null)"; return; }
+    $("treeRaw").textContent = JSON.stringify(root, null, 2);
+    $("treeView").innerHTML = ""; renderTree(root, 0);
+    let info = "frame tree: " + countNodes(root) + " nodes, root=" + (root.type || "?");
+    try {
+      const sessions = await api("/api/v1/sessions");
+      const s = (sessions || []).find(x => x.device_id === selectedDevice && x.app_id === selectedApp);
+      if (s) info += " · session frames=" + s.frames + " patches=" + s.patches +
+        " state=" + s.state + " runtime=" + (s.runtime || "?") + " pid=" + s.pid;
+    } catch (e) { /* frame info is best-effort */ }
+    $("frameInfo").textContent = info;
+  } catch (e) { $("frameInfo").textContent = "tree failed: " + e.message; }
+}
+
+$("createDevice").addEventListener("click", async () => {
+  try {
+    const d = await api("/api/v1/devices", {method: "POST",
+      body: JSON.stringify({profile_id: $("profile").value, name: $("devName").value})});
+    selectedDevice = d.id; say("created device " + d.id, "ok"); loadDevices();
+  } catch (e) { say("create failed: " + e.message, "err"); }
+});
+$("startDevice").addEventListener("click", async () => {
+  if (!selectedDevice) return say("no device selected", "err");
+  try { await post("/api/v1/devices/" + encodeURIComponent(selectedDevice) + "/start"); say("device started", "ok"); loadDevices(); }
+  catch (e) { say("start failed: " + e.message, "err"); }
+});
+$("stopDevice").addEventListener("click", async () => {
+  if (!selectedDevice) return say("no device selected", "err");
+  try { await post("/api/v1/devices/" + encodeURIComponent(selectedDevice) + "/stop"); say("device stopped", "ok"); loadDevices(); }
+  catch (e) { say("stop failed: " + e.message, "err"); }
+});
+$("launch").addEventListener("click", async () => {
+  if (!selectedDevice || !selectedApp) return say("select device and app", "err");
+  try {
+    await post("/api/v1/devices/" + encodeURIComponent(selectedDevice) +
+      "/apps/" + encodeURIComponent(selectedApp) + "/start");
+    say("launched MOCK app " + selectedApp + " (MockVM simulation)", "ok");
+    pollFrame();
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(pollFrame, 1000);
+  } catch (e) { say("launch failed: " + e.message, "err"); }
+});
+$("refresh").addEventListener("click", () => { loadHealth(); loadDevices(); });
+
+loadHealth(); loadProfiles(); loadDevices();
+</script>
+</body>
+</html>

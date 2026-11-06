@@ -60,6 +60,30 @@ func TestSignAndVerifyRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSignDirDoesNotMutateSource(t *testing.T) {
+	dir := t.TempDir()
+	bundlePath, _ := buildSignedApp(t, dir)
+	src := filepath.Join(dir, "app")
+	if _, err := os.Stat(filepath.Join(src, "SIGNATURE.json")); !os.IsNotExist(err) {
+		t.Fatalf("SignDir must not write SIGNATURE.json into source dir (stat err=%v)", err)
+	}
+	// The signature must instead be inside the bundle output.
+	zr, err := zip.OpenReader(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	found := false
+	for _, f := range zr.File {
+		if f.Name == "SIGNATURE.json" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("SIGNATURE.json missing from bundle output")
+	}
+}
+
 func TestTamperedPayloadRejected(t *testing.T) {
 	dir := t.TempDir()
 	bundlePath, pub := buildSignedApp(t, dir)
