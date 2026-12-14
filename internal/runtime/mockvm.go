@@ -88,6 +88,10 @@ func (vm *MockVM) run(in io.Reader) error {
 		}
 		switch env.Type {
 		case "init":
+			var init Init
+			if json.Unmarshal(line, &init) == nil && len(init.SavedState) > 0 {
+				vm.restoreState(init.SavedState)
+			}
 			vm.sendFrame()
 			vm.send(HalCallMsg{Type: "hal.call", ID: 1, Dev: "battery", Op: "level"})
 		case "input":
@@ -145,12 +149,41 @@ func (vm *MockVM) run(in io.Reader) error {
 
 func (vm *MockVM) stateBlob() json.RawMessage {
 	b, _ := json.Marshal(map[string]any{
-		"counter": vm.counter,
-		"text":    vm.text,
-		"items":   vm.items,
-		"cart":    vm.cart,
+		"counter":  vm.counter,
+		"text":     vm.text,
+		"items":    vm.items,
+		"cart":     vm.cart,
+		"display":  vm.display,
+		"calc_acc": vm.calcAcc,
+		"playing":  vm.playing,
+		"theme":    vm.theme,
 	})
 	return b
+}
+
+func (vm *MockVM) restoreState(blob json.RawMessage) {
+	var state struct {
+		Counter int      `json:"counter"`
+		Text    string   `json:"text"`
+		Items   []string `json:"items"`
+		Cart    []string `json:"cart"`
+		Display string   `json:"display"`
+		CalcAcc []string `json:"calc_acc"`
+		Playing string   `json:"playing"`
+		Theme   string   `json:"theme"`
+	}
+	if json.Unmarshal(blob, &state) != nil {
+		return
+	}
+	vm.counter, vm.text = state.Counter, state.Text
+	vm.items, vm.cart, vm.calcAcc = state.Items, state.Cart, state.CalcAcc
+	vm.display, vm.playing = state.Display, state.Playing
+	if vm.display == "" {
+		vm.display = "0"
+	}
+	if state.Theme == "light" || state.Theme == "dark" {
+		vm.theme = state.Theme
+	}
 }
 
 func (vm *MockVM) handleInput(msg InputMsg) {

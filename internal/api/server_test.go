@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -68,7 +69,7 @@ func buildBundle(t *testing.T) (string, string) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "app")
 	_ = os.MkdirAll(filepath.Join(src, "payload"), 0o755)
-	man := packages.Manifest{ID: "com.example.calc", Name: "Calc", Version: "1.0.0", Entry: "payload/index.html"}
+	man := packages.Manifest{ID: "com.example.calc", Name: "Calc", Version: "1.0.0", Entry: "payload/index.html", Permissions: []string{"storage"}}
 	mb, _ := json.Marshal(man)
 	_ = os.WriteFile(filepath.Join(src, "manifest.json"), mb, 0o644)
 	_ = os.WriteFile(filepath.Join(src, "payload", "index.html"), []byte("<h1>calc</h1>"), 0o644)
@@ -212,6 +213,84 @@ func TestDeviceAppEndToEnd(t *testing.T) {
 	doJSON(t, "GET", srv2.URL+"/api/v1/sessions", nil, &sessions)
 	if len(sessions) != 1 {
 		t.Fatalf("expected 1 session, got %d", len(sessions))
+	}
+
+	// Signed manifest grants storage; pause persists MockVM state in the
+	// private app data directory. Revoking storage suppresses restore, and
+	// granting it again restores the saved counter on the next launch.
+	var perms map[string]bool
+	if code := doJSON(t, "GET", srv2.URL+"/api/v1/devices/"+created2.ID+"/apps/com.example.calc/permissions", nil, &perms); code != http.StatusOK || !perms["storage"] {
+		t.Fatalf("storage manifest grant missing: status=%d permissions=%v", code, perms)
+	}
+	appData := filepath.Join(mgr.DataDir(), "devices", created2.ID, "data", "apps", "com.example.calc", "data", "state.json")
+	if code := doJSON(t, "POST", srv2.URL+"/api/v1/devices/"+created2.ID+"/apps/com.example.calc/pause", nil, nil); code != http.StatusOK {
+		t.Fatalf("pause status %d", code)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	var saved map[string]any
+	for time.Now().Before(deadline) {
+		b, err := os.ReadFile(appData)
+		if err == nil && json.Unmarshal(b, &saved) == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if saved["display"] != "7" {
+		t.Fatalf("state was not persisted: %v", saved)
+	}
+	if code := doJSON(t, "POST", srv2.URL+"/api/v1/devices/"+created2.ID+"/apps/com.example.calc/stop", nil, nil); code != http.StatusOK {
+		t.Fatalf("stop status %d", code)
+	}
+	permURL := srv2.URL + "/api/v1/devices/" + created2.ID + "/apps/com.example.calc/permissions"
+	fetchTree := func() string {
+		resp, err := http.Get(treeURL)
+		if err != nil {
+			return ""
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	if code := doJSON(t, "POST", permURL, map[string]any{"permission": "storage", "grant": false}, nil); code != http.StatusOK {
+		t.Fatalf("revoke storage status %d", code)
+	}
+	launchURL := srv2.URL + "/api/v1/devices/" + created2.ID + "/apps/com.example.calc/start"
+	if code := doJSON(t, "POST", launchURL, nil, nil); code != http.StatusOK {
+		t.Fatalf("launch without storage status %d", code)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tree = fetchTree()
+		if strings.Contains(tree, "counter") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(tree, `"text":"0"`) {
+		t.Fatalf("revoked storage unexpectedly restored saved state: %s", tree)
+	}
+	if code := doJSON(t, "POST", srv2.URL+"/api/v1/devices/"+created2.ID+"/apps/com.example.calc/stop", nil, nil); code != http.StatusOK {
+		t.Fatalf("stop after permission gate status %d", code)
+	}
+	if code := doJSON(t, "POST", permURL, map[string]any{"permission": "storage", "grant": true}, nil); code != http.StatusOK {
+		t.Fatalf("grant storage status %d", code)
+	}
+	if code := doJSON(t, "POST", launchURL, nil, nil); code != http.StatusOK {
+		t.Fatalf("relaunch with storage status %d", code)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	tree = ""
+	for time.Now().Before(deadline) {
+		tree = fetchTree()
+		if strings.Contains(tree, "counter") {
+			if strings.Contains(tree, `"text":"7"`) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(tree, `"text":"7"`) {
+		t.Fatalf("granted storage did not restore state: %s", tree)
 	}
 }
 

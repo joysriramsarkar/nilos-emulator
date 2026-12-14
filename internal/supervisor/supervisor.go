@@ -234,6 +234,7 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 	}
 
 	devSettings := dev.Settings
+	dataDir := filepath.Join(dev.AppDataDir(app.ID), "data")
 	initMsg := runtime.Init{
 		Device: runtime.DeviceInit{
 			Profile:     profile.ID,
@@ -249,8 +250,11 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 		Theme:       devSettings.Theme,
 		FontScale:   devSettings.FontScale,
 		Permissions: appInfo.Permissions,
-		AppData:     filepath.Join(dev.AppDataDir(app.ID), "data"),
+		AppData:     dataDir,
 		Seed:        s.cfg.Seed,
+	}
+	if app.Permissions["storage"] {
+		initMsg.SavedState = loadAppState(dataDir)
 	}
 	animations := s.cfg.Animations
 	initMsg.Animations = &animations
@@ -287,6 +291,11 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 			s.publish(dev.ID, app.ID, "trace", 0, tr)
 		},
 		OnState: func(st runtime.StateMsg) {
+			if s.manager.PermissionGranted(dev.ID, app.ID, "storage") {
+				if err := saveAppState(dataDir, st.Blob); err != nil {
+					s.manager.Logs().Emit(emulator.LogEntry{DeviceID: dev.ID, AppID: app.ID, Level: "error", Tag: "storage", Message: "could not persist app state: " + err.Error()})
+				}
+			}
 			s.publish(dev.ID, app.ID, "state", 0, st)
 		},
 		OnBus: func(b runtime.BusMsg) {
@@ -635,6 +644,47 @@ func (s *Supervisor) permitted(deviceID, appID, devName string) bool {
 		return true
 	}
 	return s.manager.PermissionGranted(deviceID, appID, perm)
+}
+
+func appStatePath(dataDir string) string { return filepath.Join(dataDir, "state.json") }
+
+func loadAppState(dataDir string) json.RawMessage {
+	b, err := os.ReadFile(appStatePath(dataDir))
+	if err != nil || !json.Valid(b) {
+		return nil
+	}
+	return json.RawMessage(b)
+}
+
+func saveAppState(dataDir string, state json.RawMessage) error {
+	if len(state) == 0 || !json.Valid(state) {
+		return fmt.Errorf("state is empty or invalid JSON")
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dataDir, ".state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(state); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, appStatePath(dataDir))
 }
 
 // scopeStorage rewrites a storage path so each app writes beneath its own
