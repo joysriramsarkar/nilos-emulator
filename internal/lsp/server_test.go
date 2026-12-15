@@ -135,3 +135,16 @@ func TestAnalyzeDetectsUnbalanced(t *testing.T) {
 		t.Fatalf("expected no diagnostics for valid code, got %+v", diags)
 	}
 }
+
+func TestWordAtClampsNegativeAndOversizedPositions(t *testing.T) {
+	text := "let όνομα = 1"
+	if got := wordAt(text, map[string]any{"line": float64(0), "character": float64(-5)}); got != "let" {
+		t.Fatalf("negative character: got %q, want %q", got, "let")
+	}
+	if got := wordAt(text, map[string]any{"line": float64(0), "character": float64(9999)}); got != "1" {
+		t.Fatalf("oversized character: got %q, want %q", got, "1")
+	}
+	if got := wordAt(text, map[string]any{"line": float64(-1), "character": float64(0)}); got != "" {
+		t.Fatalf("negative line: got %q, want empty", got)
+	}
+}

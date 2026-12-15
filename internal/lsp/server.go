@@ -165,12 +165,13 @@ func wordAt(text string, pos map[string]any) string {
 		return ""
 	}
 	line := lines[li]
-	ci := int(charF)
-	if ci > len(line) {
-		ci = len(line)
-	}
 	runes := []rune(line)
-	ri := len([]rune(line[:ci]))
+	ri := int(charF)
+	if ri < 0 {
+		ri = 0
+	} else if ri > len(runes) {
+		ri = len(runes)
+	}
 	start := ri
 	for start > 0 && isIdent(runes[start-1]) {
 		start--

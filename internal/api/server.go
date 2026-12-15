@@ -169,6 +169,9 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request, segs []st
 		case http.MethodGet:
 			s.writeJSON(w, http.StatusOK, s.deviceView(dev))
 		case http.MethodDelete:
+			// Apps on this device must not keep running against storage that
+			// is about to be deleted.
+			s.sup.StopDevice(dev)
 			if err := s.mgr.DeleteDevice(id); err != nil {
 				s.error(w, http.StatusInternalServerError, err.Error())
 				return

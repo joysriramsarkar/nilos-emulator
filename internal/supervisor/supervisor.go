@@ -83,6 +83,18 @@ type session struct {
 	device  *emulator.Device
 	stopped bool
 	release sandbox.Release
+
+	releaseOnce sync.Once
+}
+
+// cleanup releases host resources exactly once, whether the app was stopped
+// by the user or exited on its own.
+func (se *session) cleanup() {
+	se.releaseOnce.Do(func() {
+		if se.release != nil {
+			se.release()
+		}
+	})
 }
 
 // New creates a supervisor bound to a device manager.
@@ -127,13 +139,13 @@ func (s *Supervisor) publish(deviceID, appID, typ string, seq uint64, v any) {
 		return
 	}
 	ev := Event{DeviceID: deviceID, AppID: appID, Type: typ, Seq: seq, Data: data, Ts: time.Now().UnixMilli()}
+	// Send while holding the read lock: unsubscribe closes its channel under
+	// the write lock, so sending from a snapshot taken after RUnlock could
+	// hit an already-closed channel. The sends are non-blocking, so holding
+	// the lock is cheap.
 	s.mu.RLock()
-	subs := make([]chan Event, 0, len(s.subs))
+	defer s.mu.RUnlock()
 	for _, ch := range s.subs {
-		subs = append(subs, ch)
-	}
-	s.mu.RUnlock()
-	for _, ch := range subs {
 		select {
 		case ch <- ev:
 		default:
@@ -253,7 +265,7 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 		AppData:     dataDir,
 		Seed:        s.cfg.Seed,
 	}
-	if app.Permissions["storage"] {
+	if s.storageGranted(dev.ID, app.ID) {
 		initMsg.SavedState = loadAppState(dataDir)
 	}
 	animations := s.cfg.Animations
@@ -276,6 +288,7 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 		return dispatcher.Call(devName, op, args)
 	}
 
+	var se *session
 	cb := runtime.Callbacks{
 		OnFrame: func(f runtime.FrameMsg) {
 			s.publish(dev.ID, app.ID, "frame", f.Seq, f)
@@ -291,7 +304,7 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 			s.publish(dev.ID, app.ID, "trace", 0, tr)
 		},
 		OnState: func(st runtime.StateMsg) {
-			if s.manager.PermissionGranted(dev.ID, app.ID, "storage") {
+			if s.storageGranted(dev.ID, app.ID) {
 				if err := saveAppState(dataDir, st.Blob); err != nil {
 					s.manager.Logs().Emit(emulator.LogEntry{DeviceID: dev.ID, AppID: app.ID, Level: "error", Tag: "storage", Message: "could not persist app state: " + err.Error()})
 				}
@@ -307,6 +320,11 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 			s.publish(dev.ID, app.ID, "error", 0, e)
 		},
 		OnExit: func(e runtime.ExitMsg) {
+			// Drop the session so the app can be launched again, and release
+			// its sandbox resources if nobody called Stop.
+			if gone := s.forgetSession(key, se); gone != nil {
+				gone.cleanup()
+			}
 			_ = s.manager.UpdateAppState(dev.ID, app.ID, emulator.LifecycleDestroyed, "", 0)
 			s.publish(dev.ID, app.ID, "exit", 0, e)
 		},
@@ -342,7 +360,7 @@ func (s *Supervisor) Launch(dev *emulator.Device, app emulator.InstalledApp) (st
 		return "", 0, err
 	}
 
-	se := &session{info: SessionInfo{DeviceID: dev.ID, AppID: app.ID, Session: sess.ID, State: sess.State(), Runtime: RuntimeMockVM, Pid: pid}, sess: sess, hal: dispatcher, app: app, device: dev, release: release}
+	se = &session{info: SessionInfo{DeviceID: dev.ID, AppID: app.ID, Session: sess.ID, State: sess.State(), Runtime: RuntimeMockVM, Pid: pid}, sess: sess, hal: dispatcher, app: app, device: dev, release: release}
 	s.mu.Lock()
 	s.sessions[key] = se
 	s.mu.Unlock()
@@ -414,9 +432,7 @@ func (s *Supervisor) Stop(dev *emulator.Device, appID string) error {
 	if se.sess != nil {
 		_ = se.sess.Stop()
 	}
-	if se.release != nil {
-		se.release()
-	}
+	se.cleanup()
 	_ = s.manager.UpdateAppState(dev.ID, appID, emulator.LifecycleDestroyed, "", 0)
 	s.manager.Logs().Emit(emulator.LogEntry{DeviceID: dev.ID, AppID: appID, Level: "info", Tag: "runtime", Message: "app stopped"})
 	return nil
@@ -444,6 +460,34 @@ func (s *Supervisor) get(deviceID, appID string) *session {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.sessions[deviceID+"/"+appID]
+}
+
+// forgetSession removes key from the session table when it still refers to
+// want (nil matches any entry) and returns the removed session.
+func (s *Supervisor) forgetSession(key string, want *session) *session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	se, ok := s.sessions[key]
+	if !ok || (want != nil && se != want) {
+		return nil
+	}
+	delete(s.sessions, key)
+	return se
+}
+
+// StopDevice stops every app running on a device, e.g. before deleting it.
+func (s *Supervisor) StopDevice(dev *emulator.Device) {
+	s.mu.RLock()
+	var appIDs []string
+	for _, se := range s.sessions {
+		if se.info.DeviceID == dev.ID {
+			appIDs = append(appIDs, se.info.AppID)
+		}
+	}
+	s.mu.RUnlock()
+	for _, appID := range appIDs {
+		_ = s.Stop(dev, appID)
+	}
 }
 
 // SendInput forwards an input event to a running app.
@@ -644,6 +688,18 @@ func (s *Supervisor) permitted(deviceID, appID, devName string) bool {
 		return true
 	}
 	return s.manager.PermissionGranted(deviceID, appID, perm)
+}
+
+// storageGranted reports whether the app may persist its state. "storage" is
+// the legacy name for the HAL's "filesystem" device, and installations may
+// carry either spelling; checking only one silently drops saved state.
+func (s *Supervisor) storageGranted(deviceID, appID string) bool {
+	for _, perm := range []string{"storage", "filesystem", "fs"} {
+		if s.manager.PermissionGranted(deviceID, appID, perm) {
+			return true
+		}
+	}
+	return false
 }
 
 func appStatePath(dataDir string) string { return filepath.Join(dataDir, "state.json") }

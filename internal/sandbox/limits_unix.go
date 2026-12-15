@@ -19,7 +19,10 @@ func attach(pid int, l Limits) (Release, error) {
 	if err != nil {
 		return nil, nil
 	}
-	group := filepath.Join(current, "nilemu")
+	// One cgroup per attached process: a shared "nilemu" group made every
+	// app overwrite the others' memory.max, and one app's release removed
+	// the group while its siblings were still using it.
+	group := filepath.Join(current, "nilemu-"+strconv.Itoa(pid))
 	if err := os.MkdirAll(group, 0o755); err != nil {
 		return nil, nil
 	}

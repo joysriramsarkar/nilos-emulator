@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os/exec"
+	"sync"
 )
 
 // Transport abstracts the byte channel between host and VM so that the
@@ -22,6 +23,9 @@ type execTransport struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
+
+	waitOnce sync.Once
+	waitErr  error
 }
 
 // NewExecTransport starts bin with args, wiring stdin/stdout for the protocol
@@ -55,16 +59,28 @@ func (t *execTransport) Reader() io.Reader { return t.stdout }
 func (t *execTransport) Writer() io.Writer { return t.stdin }
 func (t *execTransport) Close() error {
 	_ = t.stdin.Close()
-	if t.cmd.Process != nil {
-		return t.cmd.Process.Kill()
+	if t.cmd.Process == nil {
+		return nil
 	}
-	return nil
+	killErr := t.cmd.Process.Kill()
+	// Reap the worker: without Wait the process stays a zombie and its
+	// pipes/file descriptors leak on every app stop.
+	_ = t.wait()
+	return killErr
 }
+
+// wait reaps the child exactly once, so Close and Wait can both be called.
+func (t *execTransport) wait() error {
+	t.waitOnce.Do(func() {
+		if t.cmd.Process != nil {
+			t.waitErr = t.cmd.Wait()
+		}
+	})
+	return t.waitErr
+}
+
 func (t *execTransport) Wait() error {
-	if t.cmd.Process != nil {
-		return t.cmd.Wait()
-	}
-	return nil
+	return t.wait()
 }
 func (t *execTransport) Pid() int {
 	if t.cmd.Process != nil {
